@@ -1,0 +1,14 @@
+{
+  "name": "@hook-hasp/client",
+  "version": "0.1.0",
+  "description": "Client-side Soroban error parser, toast integration, and recovery actions for hook-hasp contracts",
+  "type": "module",
+  "main": "src/index.ts",
+  "scripts": {
+    "test": "node --experimental-vm-modules node_modules/.bin/jest"
+  },
+  "devDependencies": {
+    "typescript": "^5.0.0"
+  },
+  "license": "MIT"
+}
