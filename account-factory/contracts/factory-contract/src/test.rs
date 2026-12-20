@@ -40,6 +40,15 @@ struct FactorySetup<'a> {
 }
 
 fn install_factory(env: &Env) -> FactorySetup<'_> {
+    install_factory_with_tokens(env, Vec::new(env))
+}
+
+/// Like [`install_factory`], but lets a test supply the factory's approved
+/// default-token set instead of an empty one.
+fn install_factory_with_tokens(
+    env: &Env,
+    approved_default_tokens: Vec<Address>,
+) -> FactorySetup<'_> {
     let account_hash = env.deployer().upload_contract_wasm(dummy_account::WASM);
 
     let ed25519_verifier = env.register(dummy_singleton::WASM, ());
@@ -53,6 +62,7 @@ fn install_factory(env: &Env) -> FactorySetup<'_> {
             ed25519_verifier.clone(),
             webauthn_verifier.clone(),
             threshold_policy.clone(),
+            approved_default_tokens,
         ),
     );
 
@@ -70,8 +80,10 @@ fn install_factory_stub(env: &Env) -> ContractClient<'_> {
     let zero_hash = BytesN::from_array(env, &[0; 32]);
     let singleton = env.register(dummy_singleton::WASM, ());
 
-    let contract_id =
-        env.register(Contract, (zero_hash, singleton.clone(), singleton.clone(), singleton));
+    let contract_id = env.register(
+        Contract,
+        (zero_hash, singleton.clone(), singleton.clone(), singleton, Vec::<Address>::new(env)),
+    );
 
     ContractClient::new(env, &contract_id)
 }
@@ -131,7 +143,10 @@ fn constructor_rejects_undeployed_singletons() {
     // constructor-level failures cannot be caught with try_* client methods
     // because no client exists until registration succeeds.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        env.register(Contract, (zero_hash, fake.clone(), fake.clone(), fake.clone()));
+        env.register(
+            Contract,
+            (zero_hash, fake.clone(), fake.clone(), fake.clone(), Vec::<Address>::new(&env)),
+        );
     }));
 
     assert!(result.is_err());
@@ -529,4 +544,354 @@ fn create_account_with_delegated_and_external_multisig() {
 
     assert_eq!(expected, actual);
     assert!(actual.executable().is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Adversarial tests — Salt collision and front-running
+// ---------------------------------------------------------------------------
+
+#[test]
+fn salt_collision_with_different_signers_produces_isolated_distinct_addresses() {
+    let env = Env::default();
+    let setup = install_factory(&env);
+
+    // Two users/parties submit the exact same account_salt, but with different signers.
+    let shared_salt = BytesN::from_array(&env, &[0x42; 32]);
+
+    let user_a_params = AccountInitParams {
+        signers: soroban_sdk::vec![&env, ext_ed25519_signer(&env, 10)],
+        threshold: None,
+        account_salt: shared_salt.clone(),
+    };
+
+    let user_b_params = AccountInitParams {
+        signers: soroban_sdk::vec![&env, ext_ed25519_signer(&env, 20)],
+        threshold: None,
+        account_salt: shared_salt.clone(),
+    };
+
+    // Derived addresses must be strictly isolated and distinct despite identical salt
+    let addr_a = setup.client.get_account_address(&user_a_params);
+    let addr_b = setup.client.get_account_address(&user_b_params);
+    assert_ne!(addr_a, addr_b);
+
+    // Deploy User A's account first
+    let deployed_a = setup.client.create_account(&user_a_params);
+    assert_eq!(deployed_a, addr_a);
+    assert!(deployed_a.executable().is_some());
+
+    // Deploy User B's account afterwards — both succeed independently and do not collide
+    let deployed_b = setup.client.create_account(&user_b_params);
+    assert_eq!(deployed_b, addr_b);
+    assert!(deployed_b.executable().is_some());
+    assert_ne!(deployed_a, deployed_b);
+}
+
+#[test]
+fn salt_collision_with_different_thresholds_produces_isolated_distinct_addresses() {
+    let env = Env::default();
+    let setup = install_factory(&env);
+
+    let shared_salt = BytesN::from_array(&env, &[0x77; 32]);
+    let signers = soroban_sdk::vec![
+        &env,
+        ext_ed25519_signer(&env, 11),
+        ext_ed25519_signer(&env, 12),
+    ];
+
+    let params_thresh_1 = AccountInitParams {
+        signers: signers.clone(),
+        threshold: Some(1),
+        account_salt: shared_salt.clone(),
+    };
+
+    let params_thresh_2 = AccountInitParams {
+        signers,
+        threshold: Some(2),
+        account_salt: shared_salt,
+    };
+
+    let addr_thresh_1 = setup.client.get_account_address(&params_thresh_1);
+    let addr_thresh_2 = setup.client.get_account_address(&params_thresh_2);
+    assert_ne!(addr_thresh_1, addr_thresh_2);
+
+    let deployed_1 = setup.client.create_account(&params_thresh_1);
+    let deployed_2 = setup.client.create_account(&params_thresh_2);
+
+    assert_eq!(deployed_1, addr_thresh_1);
+    assert_eq!(deployed_2, addr_thresh_2);
+    assert_ne!(deployed_1, deployed_2);
+}
+
+#[test]
+fn front_running_deployment_is_idempotent_and_safe() {
+    let env = Env::default();
+    let setup = install_factory(&env);
+
+    // An honest user constructs account parameters
+    let params = AccountInitParams {
+        signers: soroban_sdk::vec![&env, ext_ed25519_signer(&env, 55)],
+        threshold: None,
+        account_salt: BytesN::from_array(&env, &[0x99; 32]),
+    };
+
+    let target_account_address = setup.client.get_account_address(&params);
+
+    // Adversary observes transaction in mempool and front-runs by calling create_account
+    // with the identical parameters first
+    let front_run_deployed = setup.client.create_account(&params);
+    assert_eq!(front_run_deployed, target_account_address);
+    assert!(front_run_deployed.executable().is_some());
+
+    // Exactly 1 AccountCreated event emitted for the front-runner's deployment
+    assert_eq!(env.events().all().events().len(), 1);
+
+    // Honest user's subsequent create_account call executes
+    // Because deployment is idempotent, it succeeds safely, returning the expected account address
+    // without deploying duplicate state or emitting a duplicate creation event
+    let honest_deployed = setup.client.create_account(&params);
+    assert_eq!(honest_deployed, target_account_address);
+    assert_eq!(honest_deployed, front_run_deployed);
+
+    // No duplicate event was published on the second call
+    assert_eq!(env.events().all().events().len(), 0);
+}
+
+#[test]
+fn front_running_attempt_with_malicious_signers_does_not_hijack_victim_address() {
+    let env = Env::default();
+    let setup = install_factory(&env);
+
+    let salt = BytesN::from_array(&env, &[0xAA; 32]);
+
+    // Honest user's target parameters
+    let victim_params = AccountInitParams {
+        signers: soroban_sdk::vec![&env, ext_ed25519_signer(&env, 88)],
+        threshold: None,
+        account_salt: salt.clone(),
+    };
+    let victim_address = setup.client.get_account_address(&victim_params);
+
+    // Adversary attempts to hijack victim's deployment by front-running with the same salt
+    // but replacing victim's signer with attacker's signer
+    let attacker_params = AccountInitParams {
+        signers: soroban_sdk::vec![&env, ext_ed25519_signer(&env, 99)],
+        threshold: None,
+        account_salt: salt,
+    };
+    let attacker_address = setup.client.get_account_address(&attacker_params);
+
+    // Attacker's address cannot collide with victim's address
+    assert_ne!(attacker_address, victim_address);
+
+    // Attacker deploys first
+    let attacker_deployed = setup.client.create_account(&attacker_params);
+    assert_eq!(attacker_deployed, attacker_address);
+    assert_ne!(attacker_deployed, victim_address);
+
+    // Victim deploys afterwards; victim's deployment succeeds unhindered at victim_address
+    let victim_deployed = setup.client.create_account(&victim_params);
+    assert_eq!(victim_deployed, victim_address);
+    assert_ne!(victim_deployed, attacker_deployed);
+    assert!(victim_deployed.executable().is_some());
+}
+
+#[test]
+fn front_running_attempt_with_delegated_signer_cannot_collide() {
+    let env = Env::default();
+    let setup = install_factory(&env);
+
+    let salt = BytesN::from_array(&env, &[0xBB; 32]);
+    let victim_delegated = delegated_signer(&env);
+    let attacker_delegated = delegated_signer(&env);
+
+    let victim_params = AccountInitParams {
+        signers: soroban_sdk::vec![&env, victim_delegated],
+        threshold: None,
+        account_salt: salt.clone(),
+    };
+    let attacker_params = AccountInitParams {
+        signers: soroban_sdk::vec![&env, attacker_delegated],
+        threshold: None,
+        account_salt: salt,
+    };
+
+    let victim_addr = setup.client.get_account_address(&victim_params);
+    let attacker_addr = setup.client.get_account_address(&attacker_params);
+    assert_ne!(victim_addr, attacker_addr);
+
+    let attacker_deployed = setup.client.create_account(&attacker_params);
+    assert_eq!(attacker_deployed, attacker_addr);
+
+    let victim_deployed = setup.client.create_account(&victim_params);
+    assert_eq!(victim_deployed, victim_addr);
+    assert_ne!(victim_deployed, attacker_deployed);
+}
+
+// ---------------------------------------------------------------------------
+// Approved default-token whitelist (#60)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn constructor_rejects_undeployed_approved_token() {
+    let env = Env::default();
+    let account_hash = env.deployer().upload_contract_wasm(dummy_account::WASM);
+    let singleton = env.register(dummy_singleton::WASM, ());
+    let bogus_token = Address::generate(&env);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.register(
+            Contract,
+            (
+                account_hash,
+                singleton.clone(),
+                singleton.clone(),
+                singleton,
+                soroban_sdk::vec![&env, bogus_token],
+            ),
+        );
+    }));
+
+    assert!(result.is_err());
+}
+
+#[test]
+fn get_approved_default_tokens_returns_stored_set() {
+    let env = Env::default();
+    let token_a = env.register(dummy_singleton::WASM, ());
+    let token_b = env.register(dummy_singleton::WASM, ());
+
+    let setup = install_factory_with_tokens(
+        &env,
+        soroban_sdk::vec![&env, token_a.clone(), token_b.clone()],
+    );
+
+    assert_eq!(
+        setup.client.get_approved_default_tokens(),
+        soroban_sdk::vec![&env, token_a, token_b]
+    );
+}
+
+#[test]
+fn create_account_with_tokens_rejects_unapproved() {
+    let env = Env::default();
+    let setup = install_factory(&env);
+    let token = env.register(dummy_singleton::WASM, ());
+
+    let params = AccountInitParams {
+        signers: soroban_sdk::vec![&env, ext_ed25519_signer(&env, 1)],
+        threshold: None,
+        account_salt: BytesN::from_array(&env, &[20; 32]),
+    };
+
+    assert!(setup
+        .client
+        .try_create_account_with_tokens(&params, &soroban_sdk::vec![&env, token])
+        .is_err());
+}
+
+#[test]
+fn create_account_with_tokens_accepts_approved() {
+    let env = Env::default();
+    let approved_token = env.register(dummy_singleton::WASM, ());
+    let setup = install_factory_with_tokens(&env, soroban_sdk::vec![&env, approved_token.clone()]);
+
+    let params = AccountInitParams {
+        signers: soroban_sdk::vec![&env, ext_ed25519_signer(&env, 2)],
+        threshold: None,
+        account_salt: BytesN::from_array(&env, &[21; 32]),
+    };
+
+    let expected = setup.client.get_account_address(&params);
+    let actual =
+        setup.client.create_account_with_tokens(&params, &soroban_sdk::vec![&env, approved_token]);
+
+    assert_eq!(expected, actual);
+    assert!(actual.executable().is_some());
+}
+
+#[test]
+fn create_account_with_tokens_rejects_unapproved_among_approved() {
+    let env = Env::default();
+    let approved_token = env.register(dummy_singleton::WASM, ());
+    let unapproved_token = env.register(dummy_singleton::WASM, ());
+    let setup = install_factory_with_tokens(&env, soroban_sdk::vec![&env, approved_token.clone()]);
+
+    let params = AccountInitParams {
+        signers: soroban_sdk::vec![&env, ext_ed25519_signer(&env, 3)],
+        threshold: None,
+        account_salt: BytesN::from_array(&env, &[22; 32]),
+    };
+
+    assert!(setup
+        .client
+        .try_create_account_with_tokens(
+            &params,
+            &soroban_sdk::vec![&env, approved_token, unapproved_token]
+        )
+        .is_err());
+}
+
+#[test]
+fn create_account_with_tokens_rejects_unapproved_even_when_already_deployed() {
+    let env = Env::default();
+    let approved_token = env.register(dummy_singleton::WASM, ());
+    let unapproved_token = env.register(dummy_singleton::WASM, ());
+    let setup = install_factory_with_tokens(&env, soroban_sdk::vec![&env, approved_token]);
+
+    let params = AccountInitParams {
+        signers: soroban_sdk::vec![&env, ext_ed25519_signer(&env, 4)],
+        threshold: None,
+        account_salt: BytesN::from_array(&env, &[23; 32]),
+    };
+
+    // Deploy the account first with empty default tokens.
+    let account = setup.client.create_account(&params);
+    assert!(account.executable().is_some());
+
+    // Calling create_account_with_tokens with an unapproved token must STILL
+    // reject rather than bypassing validation via the idempotent early return.
+    assert!(setup
+        .client
+        .try_create_account_with_tokens(&params, &soroban_sdk::vec![&env, unapproved_token])
+        .is_err());
+}
+
+#[test]
+fn test_gas_calibration_and_resource_bounds_v22() {
+    let env = Env::default();
+    let setup = install_factory(&env);
+
+    let params = AccountInitParams {
+        signers: soroban_sdk::vec![&env, delegated_signer(&env), ext_webauthn_signer(&env, 12)],
+        threshold: Some(2),
+        account_salt: BytesN::from_array(&env, &[77; 32]),
+    };
+
+    // Reset budget before benchmarking factory create_account invocation
+    env.cost_estimate().budget().reset_default();
+
+    let actual = setup.client.create_account(&params);
+
+    let cpu_cost = env.cost_estimate().budget().cpu_instruction_cost();
+    let mem_cost = env.cost_estimate().budget().memory_bytes_cost();
+
+    const TX_MAX_CPU_INSTRUCTIONS: u64 = 100_000_000;
+    const TX_MAX_MEMORY_BYTES: u64 = 41_943_040; // 40 MiB
+
+    assert!(actual.executable().is_some());
+    assert!(cpu_cost > 0, "CPU cost must be metered");
+    assert!(mem_cost > 0, "Memory cost must be metered");
+    assert!(
+        cpu_cost < TX_MAX_CPU_INSTRUCTIONS,
+        "CPU cost {} exceeds transaction limit {}",
+        cpu_cost,
+        TX_MAX_CPU_INSTRUCTIONS
+    );
+    assert!(
+        mem_cost < TX_MAX_MEMORY_BYTES,
+        "Memory cost {} exceeds transaction limit {}",
+        mem_cost,
+        TX_MAX_MEMORY_BYTES
+    );
 }

@@ -3,15 +3,26 @@ extern crate std;
 
 use soroban_sdk::{
     auth::{Context, ContractContext},
-    testutils::Address as _,
+    testutils::{Address as _, Ledger as _},
     vec, Address, Env, IntoVal, Symbol, Val, Vec,
 };
 use stellar_accounts::smart_account::{ContextRule, ContextRuleType, Signer};
 
 use crate::{
-    RecipientAccountParams, RecipientAllowlistPolicy, RecipientAllowlistPolicyClient,
-    MAX_ALLOWED_RECIPIENTS,
+    is_valid_address_strkey, RecipientAccountParams, RecipientAllowlistPolicy,
+    RecipientAllowlistPolicyClient, MAX_ALLOWED_RECIPIENTS,
 };
+
+const CONTRACT_STRKEY: &[u8; 56] = b"CABX7KCI2S6QH3SG6TBFG3XUKNBWIBPDVRXSECJSRRZQQUYXNVVKO44L";
+const ACCOUNT_STRKEY: &[u8; 56] = b"GCOWPY2RHD6Y764NAEIB2SMJITDJLAJ7X4WVAQWQQKQTPRNRQKMT2W5K";
+
+fn strkey_bytes(address: &Address) -> [u8; 56] {
+    let encoded = address.to_string().to_bytes();
+    assert_eq!(encoded.len(), 56);
+    let mut buf = [0u8; 56];
+    encoded.copy_into_slice(&mut buf);
+    buf
+}
 
 fn create_context_rule(e: &Env) -> ContextRule {
     let signer = Address::generate(e);
@@ -187,4 +198,381 @@ fn test_uninstall_clears_state() {
 
     let res = client.try_get_allowed_recipients(&rule.id, &smart_account);
     assert!(res.is_err());
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #1)")] // SmartAccountNotInstalled
+fn test_uninstall_rejects_not_installed() {
+    let (e, smart_account, client) = setup_env();
+    let rule = create_context_rule(&e);
+
+    client.uninstall(&rule, &smart_account);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")] // AlreadyInstalled
+fn test_install_rejects_already_installed() {
+    let (e, smart_account, client) = setup_env();
+    let rule = create_context_rule(&e);
+
+    let allowed_recipients = vec![&e, Address::generate(&e)];
+    client.install(
+        &RecipientAccountParams { allowed_recipients: allowed_recipients.clone() },
+        &rule,
+        &smart_account,
+    );
+    client.install(&RecipientAccountParams { allowed_recipients }, &rule, &smart_account);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #4)")] // RecipientNotAllowed
+fn test_enforce_rejects_empty_authenticated_signers() {
+    let (e, smart_account, client) = setup_env();
+
+    let contract_target = Address::generate(&e);
+    let mut rule = create_context_rule(&e);
+    rule.context_type = ContextRuleType::CallContract(contract_target.clone());
+
+    let recipient = Address::generate(&e);
+    let allowed_recipients = vec![&e, recipient.clone()];
+    client.install(&RecipientAccountParams { allowed_recipients }, &rule, &smart_account);
+
+    let args: Vec<Val> =
+        vec![&e, smart_account.into_val(&e), recipient.into_val(&e), 100i128.into_val(&e)];
+    let context = Context::Contract(ContractContext {
+        contract: contract_target,
+        fn_name: Symbol::new(&e, "transfer"),
+        args,
+    });
+
+    client.enforce(&context, &Vec::new(&e), &rule, &smart_account);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #6)")] // InvalidTransferArgs
+fn test_enforce_rejects_missing_transfer_args() {
+    let (e, smart_account, client) = setup_env();
+
+    let contract_target = Address::generate(&e);
+    let mut rule = create_context_rule(&e);
+    rule.context_type = ContextRuleType::CallContract(contract_target.clone());
+
+    let recipient = Address::generate(&e);
+    let allowed_recipients = vec![&e, recipient];
+    client.install(&RecipientAccountParams { allowed_recipients }, &rule, &smart_account);
+
+    // Only 1 arg (missing recipient at index 1)
+    let args: Vec<Val> = vec![&e, smart_account.into_val(&e)];
+    let context = Context::Contract(ContractContext {
+        contract: contract_target,
+        fn_name: Symbol::new(&e, "transfer"),
+        args,
+    });
+
+    client.enforce(&context, &rule.signers, &rule, &smart_account);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #6)")] // InvalidTransferArgs
+fn test_enforce_rejects_invalid_recipient_arg_type() {
+    let (e, smart_account, client) = setup_env();
+
+    let contract_target = Address::generate(&e);
+    let mut rule = create_context_rule(&e);
+    rule.context_type = ContextRuleType::CallContract(contract_target.clone());
+
+    let recipient = Address::generate(&e);
+    let allowed_recipients = vec![&e, recipient];
+    client.install(&RecipientAccountParams { allowed_recipients }, &rule, &smart_account);
+
+    // 2nd arg is an integer instead of Address
+    let args: Vec<Val> =
+        vec![&e, smart_account.into_val(&e), 12345i128.into_val(&e), 100i128.into_val(&e)];
+    let context = Context::Contract(ContractContext {
+        contract: contract_target,
+        fn_name: Symbol::new(&e, "transfer"),
+        args,
+    });
+
+    client.enforce(&context, &rule.signers, &rule, &smart_account);
+}
+
+#[test]
+fn test_set_allowed_recipients_success() {
+    let (e, smart_account, client) = setup_env();
+    let rule = create_context_rule(&e);
+
+    let recipient1 = Address::generate(&e);
+    let allowed_recipients1 = vec![&e, recipient1];
+    client.install(
+        &RecipientAccountParams { allowed_recipients: allowed_recipients1 },
+        &rule,
+        &smart_account,
+    );
+
+    let recipient2 = Address::generate(&e);
+    let allowed_recipients2 = vec![&e, recipient2.clone()];
+    client.set_allowed_recipients(&allowed_recipients2, &rule.id, &smart_account);
+
+    assert_eq!(client.get_allowed_recipients(&rule.id, &smart_account), allowed_recipients2);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")] // InvalidAllowedRecipients
+fn test_set_allowed_recipients_rejects_empty() {
+    let (e, smart_account, client) = setup_env();
+    let rule = create_context_rule(&e);
+
+    let recipient1 = Address::generate(&e);
+    client.install(
+        &RecipientAccountParams { allowed_recipients: vec![&e, recipient1] },
+        &rule,
+        &smart_account,
+    );
+
+    client.set_allowed_recipients(&Vec::new(&e), &rule.id, &smart_account);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")] // InvalidAllowedRecipients
+fn test_set_allowed_recipients_rejects_too_large() {
+    let (e, smart_account, client) = setup_env();
+    let rule = create_context_rule(&e);
+
+    let recipient1 = Address::generate(&e);
+    client.install(
+        &RecipientAccountParams { allowed_recipients: vec![&e, recipient1] },
+        &rule,
+        &smart_account,
+    );
+
+    let mut too_many = Vec::new(&e);
+    for _ in 0..(MAX_ALLOWED_RECIPIENTS + 1) {
+        too_many.push_back(Address::generate(&e));
+    }
+    client.set_allowed_recipients(&too_many, &rule.id, &smart_account);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #1)")] // SmartAccountNotInstalled
+fn test_set_allowed_recipients_rejects_not_installed() {
+    let (e, smart_account, client) = setup_env();
+    let rule = create_context_rule(&e);
+
+    let recipient = Address::generate(&e);
+    client.set_allowed_recipients(&vec![&e, recipient], &rule.id, &smart_account);
+}
+
+
+// ################## STORAGE TTL / EXPIRY THRESHOLD TESTS (#187) ##################
+
+const RECIPIENT_NEAR_EXPIRY_LEDGER: u32 = 501_000;
+
+#[test]
+fn get_allowed_recipients_near_ttl_threshold_renews_and_succeeds() {
+    let (e, smart_account, client) = setup_env();
+
+    let rule = create_context_rule(&e);
+    let recipient = Address::generate(&e);
+    let allowed_recipients = vec![&e, recipient];
+
+    client.install(
+        &RecipientAccountParams { allowed_recipients: allowed_recipients.clone() },
+        &rule,
+        &smart_account,
+    );
+
+    e.ledger().with_mut(|li| {
+        li.sequence_number = RECIPIENT_NEAR_EXPIRY_LEDGER;
+        li.max_entry_ttl = 6_312_000;
+        li.min_persistent_entry_ttl = 1;
+    });
+
+    let result = client.get_allowed_recipients(&rule.id, &smart_account);
+    assert_eq!(result, allowed_recipients);
+}
+
+#[test]
+fn install_at_high_ledger_sequence_succeeds() {
+    let (e, smart_account, client) = setup_env();
+
+    e.ledger().with_mut(|li| {
+        li.sequence_number = 1_000_000;
+        li.max_entry_ttl = 6_312_000;
+        li.min_persistent_entry_ttl = 1;
+    });
+
+    let rule = create_context_rule(&e);
+    let recipient = Address::generate(&e);
+    let allowed_recipients = vec![&e, recipient];
+
+    client.install(
+        &RecipientAccountParams { allowed_recipients: allowed_recipients.clone() },
+        &rule,
+        &smart_account,
+    );
+
+    let result = client.get_allowed_recipients(&rule.id, &smart_account);
+    assert_eq!(result, allowed_recipients);
+}
+
+#[test]
+fn reclaim_storage_on_absent_entry_is_idempotent() {
+    let (e, smart_account, client) = setup_env();
+    let rule = create_context_rule(&e);
+
+    client.reclaim_storage(&rule.id, &smart_account);
+
+    let res = client.try_get_allowed_recipients(&rule.id, &smart_account);
+    assert!(res.is_err());
+}
+
+#[test]
+fn reclaim_storage_removes_installed_entry() {
+    let (e, smart_account, client) = setup_env();
+
+    let rule = create_context_rule(&e);
+    let allowed_recipients = vec![&e, Address::generate(&e)];
+
+    client.install(&RecipientAccountParams { allowed_recipients }, &rule, &smart_account);
+    client.reclaim_storage(&rule.id, &smart_account);
+
+    let res = client.try_get_allowed_recipients(&rule.id, &smart_account);
+    assert!(res.is_err());
+}
+
+// ################## ADDRESS SANITIZATION / CHECKSUMS (#189) ##################
+
+#[test]
+fn test_strkey_validation_accepts_contract_and_account_ids() {
+    assert!(is_valid_address_strkey(CONTRACT_STRKEY));
+    assert!(is_valid_address_strkey(ACCOUNT_STRKEY));
+}
+
+#[test]
+fn test_strkey_validation_accepts_live_addresses() {
+    let e = Env::default();
+
+    for _ in 0..4 {
+        assert!(is_valid_address_strkey(&strkey_bytes(&Address::generate(&e))));
+    }
+
+    let account = Address::from_str(&e, std::str::from_utf8(ACCOUNT_STRKEY).unwrap());
+    assert!(is_valid_address_strkey(&strkey_bytes(&account)));
+}
+
+#[test]
+fn test_strkey_validation_rejects_bad_checksum() {
+    let mut corrupted = *CONTRACT_STRKEY;
+    corrupted[55] = if corrupted[55] == b'A' { b'B' } else { b'A' };
+    assert!(!is_valid_address_strkey(&corrupted));
+}
+
+#[test]
+fn test_strkey_validation_rejects_tampered_payload() {
+    let mut tampered = *ACCOUNT_STRKEY;
+    tampered[20] = if tampered[20] == b'Q' { b'R' } else { b'Q' };
+    assert!(!is_valid_address_strkey(&tampered));
+}
+
+#[test]
+fn test_strkey_validation_rejects_wrong_prefix() {
+    let mut muxed = *ACCOUNT_STRKEY;
+    muxed[0] = b'M';
+    assert!(!is_valid_address_strkey(&muxed));
+
+    let mut contract = *CONTRACT_STRKEY;
+    contract[0] = b'A';
+    assert!(!is_valid_address_strkey(&contract));
+}
+
+#[test]
+fn test_strkey_validation_rejects_bad_length() {
+    let mut short: std::vec::Vec<u8> = CONTRACT_STRKEY.to_vec();
+    short.pop();
+    assert!(!is_valid_address_strkey(&short));
+
+    let mut long: std::vec::Vec<u8> = CONTRACT_STRKEY.to_vec();
+    long.push(b'A');
+    assert!(!is_valid_address_strkey(&long));
+
+    assert!(!is_valid_address_strkey(b""));
+}
+
+#[test]
+fn test_strkey_validation_rejects_non_base32_character() {
+    let mut bad = *CONTRACT_STRKEY;
+    bad[10] = b'1';
+    assert!(!is_valid_address_strkey(&bad));
+}
+
+#[test]
+fn test_strkey_validation_rejects_non_canonical_version_byte() {
+    let mut bad = *CONTRACT_STRKEY;
+    bad[1] = b'I';
+    assert!(!is_valid_address_strkey(&bad));
+}
+
+#[test]
+fn test_install_accepts_account_and_contract_recipients() {
+    let (e, smart_account, client) = setup_env();
+
+    let rule = create_context_rule(&e);
+    let account_recipient = Address::from_str(&e, std::str::from_utf8(ACCOUNT_STRKEY).unwrap());
+    let contract_recipient = Address::generate(&e);
+
+    let allowed_recipients = vec![&e, account_recipient, contract_recipient];
+
+    client.install(
+        &RecipientAccountParams { allowed_recipients: allowed_recipients.clone() },
+        &rule,
+        &smart_account,
+    );
+
+    assert_eq!(client.get_allowed_recipients(&rule.id, &smart_account), allowed_recipients);
+}
+
+#[test]
+fn test_gas_calibration_and_resource_bounds_v22() {
+    let (e, smart_account, client) = setup_env();
+    let rule = create_context_rule(&e);
+
+    let recipient = Address::generate(&e);
+    let allowed_recipients = vec![&e, recipient.clone()];
+    client.install(&RecipientAccountParams { allowed_recipients }, &rule, &smart_account);
+
+    let contract_target = Address::generate(&e);
+    let args: Vec<Val> =
+        vec![&e, smart_account.into_val(&e), recipient.into_val(&e), 100i128.into_val(&e)];
+    let context = Context::Contract(ContractContext {
+        contract: contract_target,
+        fn_name: Symbol::new(&e, "transfer"),
+        args,
+    });
+
+    // Reset budget before benchmarking recipient allowlist enforce under Host v22 parameters
+    e.cost_estimate().budget().reset_default();
+
+    client.enforce(&context, &rule.signers, &rule, &smart_account);
+
+    let cpu_cost = e.cost_estimate().budget().cpu_instruction_cost();
+    let mem_cost = e.cost_estimate().budget().memory_bytes_cost();
+
+    const TX_MAX_CPU_INSTRUCTIONS: u64 = 100_000_000;
+    const TX_MAX_MEMORY_BYTES: u64 = 41_943_040; // 40 MiB
+
+    assert!(cpu_cost > 0, "CPU cost must be metered");
+    assert!(mem_cost > 0, "Memory cost must be metered");
+    assert!(
+        cpu_cost < TX_MAX_CPU_INSTRUCTIONS,
+        "CPU cost {} exceeds transaction limit {}",
+        cpu_cost,
+        TX_MAX_CPU_INSTRUCTIONS
+    );
+    assert!(
+        mem_cost < TX_MAX_MEMORY_BYTES,
+        "Memory cost {} exceeds transaction limit {}",
+        mem_cost,
+        TX_MAX_MEMORY_BYTES
+    );
 }

@@ -545,6 +545,123 @@ fn test_enforce_fails_index_out_of_bounds() {
 }
 
 #[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_enforce_fails_index_out_of_bounds_on_empty_args() {
+    let (e, smart_account, _, target, policy_id) = setup();
+    let rule = create_context_rule(&e, &target);
+
+    let mut conditions = Map::new(&e);
+    conditions.set(
+        Symbol::new(&e, "swap"),
+        Vec::from_array(
+            &e,
+            [Condition {
+                arg_index: 0,
+                operator: Operator::Eq,
+                expected_value: ExpectedValue::U32(100),
+            }],
+        ),
+    );
+
+    e.as_contract(&policy_id, || {
+        conditions::install(
+            &e,
+            &ParameterScopedAccountParams { conditions },
+            &rule,
+            &smart_account,
+        );
+    });
+
+    let context = create_contract_context(&e, &target, "swap", Vec::new(&e));
+    let signers = Vec::from_array(&e, [Signer::Delegated(Address::generate(&e))]);
+
+    e.as_contract(&policy_id, || {
+        conditions::enforce(&e, &context, &signers, &rule, &smart_account);
+    });
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_enforce_fails_extreme_index_out_of_bounds() {
+    let (e, smart_account, _, target, policy_id) = setup();
+    let rule = create_context_rule(&e, &target);
+
+    let mut conditions = Map::new(&e);
+    conditions.set(
+        Symbol::new(&e, "swap"),
+        Vec::from_array(
+            &e,
+            [Condition {
+                arg_index: u32::MAX,
+                operator: Operator::Eq,
+                expected_value: ExpectedValue::U32(100),
+            }],
+        ),
+    );
+
+    e.as_contract(&policy_id, || {
+        conditions::install(
+            &e,
+            &ParameterScopedAccountParams { conditions },
+            &rule,
+            &smart_account,
+        );
+    });
+
+    let context =
+        create_contract_context(&e, &target, "swap", Vec::from_array(&e, [100u32.into_val(&e)]));
+    let signers = Vec::from_array(&e, [Signer::Delegated(Address::generate(&e))]);
+
+    e.as_contract(&policy_id, || {
+        conditions::enforce(&e, &context, &signers, &rule, &smart_account);
+    });
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_enforce_fails_when_later_condition_is_out_of_bounds() {
+    let (e, smart_account, _, target, policy_id) = setup();
+    let rule = create_context_rule(&e, &target);
+
+    let mut conditions = Map::new(&e);
+    conditions.set(
+        Symbol::new(&e, "swap"),
+        Vec::from_array(
+            &e,
+            [
+                Condition {
+                    arg_index: 0,
+                    operator: Operator::Eq,
+                    expected_value: ExpectedValue::U32(100),
+                },
+                Condition {
+                    arg_index: 3,
+                    operator: Operator::Eq,
+                    expected_value: ExpectedValue::U32(100),
+                },
+            ],
+        ),
+    );
+
+    e.as_contract(&policy_id, || {
+        conditions::install(
+            &e,
+            &ParameterScopedAccountParams { conditions },
+            &rule,
+            &smart_account,
+        );
+    });
+
+    let context =
+        create_contract_context(&e, &target, "swap", Vec::from_array(&e, [100u32.into_val(&e)]));
+    let signers = Vec::from_array(&e, [Signer::Delegated(Address::generate(&e))]);
+
+    e.as_contract(&policy_id, || {
+        conditions::enforce(&e, &context, &signers, &rule, &smart_account);
+    });
+}
+
+#[test]
 #[should_panic(expected = "Error(Contract, #4)")]
 fn test_enforce_fails_unconfigured_function() {
     let (e, smart_account, _, target, policy_id) = setup();
@@ -578,4 +695,293 @@ fn test_enforce_fails_unconfigured_function() {
     e.as_contract(&policy_id, || {
         conditions::enforce(&e, &context, &signers, &rule, &smart_account);
     });
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #4)")]
+fn test_enforce_rejects_empty_authenticated_signers() {
+    let (e, smart_account, _, target, policy_id) = setup();
+    let rule = create_context_rule(&e, &target);
+
+    let mut conditions = Map::new(&e);
+    conditions.set(
+        Symbol::new(&e, "swap"),
+        Vec::from_array(
+            &e,
+            [Condition {
+                arg_index: 0,
+                operator: Operator::Eq,
+                expected_value: ExpectedValue::U32(100),
+            }],
+        ),
+    );
+
+    e.as_contract(&policy_id, || {
+        conditions::install(
+            &e,
+            &ParameterScopedAccountParams { conditions },
+            &rule,
+            &smart_account,
+        );
+    });
+
+    let context =
+        create_contract_context(&e, &target, "swap", Vec::from_array(&e, [100u32.into_val(&e)]));
+    let signers = Vec::new(&e);
+
+    e.as_contract(&policy_id, || {
+        conditions::enforce(&e, &context, &signers, &rule, &smart_account);
+    });
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #2)")]
+fn test_install_rejects_non_call_contract() {
+    let (e, smart_account, _, target, policy_id) = setup();
+    let mut rule = create_context_rule(&e, &target);
+    rule.context_type = ContextRuleType::Default;
+
+    let mut conditions = Map::new(&e);
+    conditions.set(
+        Symbol::new(&e, "swap"),
+        Vec::from_array(
+            &e,
+            [Condition {
+                arg_index: 0,
+                operator: Operator::Eq,
+                expected_value: ExpectedValue::U32(100),
+            }],
+        ),
+    );
+
+    e.as_contract(&policy_id, || {
+        conditions::install(
+            &e,
+            &ParameterScopedAccountParams { conditions },
+            &rule,
+            &smart_account,
+        );
+    });
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_install_rejects_empty_conditions() {
+    let (e, smart_account, _, target, policy_id) = setup();
+    let rule = create_context_rule(&e, &target);
+
+    let conditions = Map::new(&e);
+
+    e.as_contract(&policy_id, || {
+        conditions::install(
+            &e,
+            &ParameterScopedAccountParams { conditions },
+            &rule,
+            &smart_account,
+        );
+    });
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_install_rejects_empty_fn_conditions() {
+    let (e, smart_account, _, target, policy_id) = setup();
+    let rule = create_context_rule(&e, &target);
+
+    let mut conditions = Map::new(&e);
+    conditions.set(Symbol::new(&e, "swap"), Vec::new(&e));
+
+    e.as_contract(&policy_id, || {
+        conditions::install(
+            &e,
+            &ParameterScopedAccountParams { conditions },
+            &rule,
+            &smart_account,
+        );
+    });
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #6)")]
+fn test_install_rejects_already_installed() {
+    let (e, smart_account, _, target, policy_id) = setup();
+    let rule = create_context_rule(&e, &target);
+
+    let mut conditions = Map::new(&e);
+    conditions.set(
+        Symbol::new(&e, "swap"),
+        Vec::from_array(
+            &e,
+            [Condition {
+                arg_index: 0,
+                operator: Operator::Eq,
+                expected_value: ExpectedValue::U32(100),
+            }],
+        ),
+    );
+
+    e.as_contract(&policy_id, || {
+        conditions::install(
+            &e,
+            &ParameterScopedAccountParams { conditions: conditions.clone() },
+            &rule,
+            &smart_account,
+        );
+    });
+    e.as_contract(&policy_id, || {
+        conditions::install(
+            &e,
+            &ParameterScopedAccountParams { conditions },
+            &rule,
+            &smart_account,
+        );
+    });
+}
+
+#[test]
+fn test_uninstall_success() {
+    let (e, smart_account, rule_id, target, policy_id) = setup();
+    let rule = create_context_rule(&e, &target);
+
+    let mut conditions = Map::new(&e);
+    conditions.set(
+        Symbol::new(&e, "swap"),
+        Vec::from_array(
+            &e,
+            [Condition {
+                arg_index: 0,
+                operator: Operator::Eq,
+                expected_value: ExpectedValue::U32(100),
+            }],
+        ),
+    );
+
+    e.as_contract(&policy_id, || {
+        conditions::install(
+            &e,
+            &ParameterScopedAccountParams { conditions },
+            &rule,
+            &smart_account,
+        );
+    });
+    e.as_contract(&policy_id, || {
+        conditions::uninstall(&e, &rule, &smart_account);
+    });
+
+    let client = ParameterScopedPolicyClient::new(&e, &policy_id);
+    let res = client.try_get_conditions(&rule_id, &smart_account);
+    assert!(res.is_err());
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #1)")]
+fn test_uninstall_rejects_not_installed() {
+    let (e, smart_account, _, target, policy_id) = setup();
+    let rule = create_context_rule(&e, &target);
+
+    e.as_contract(&policy_id, || {
+        conditions::uninstall(&e, &rule, &smart_account);
+    });
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_enforce_type_mismatch_fails_condition() {
+    let (e, smart_account, _, target, policy_id) = setup();
+    let rule = create_context_rule(&e, &target);
+
+    let mut conditions = Map::new(&e);
+    conditions.set(
+        Symbol::new(&e, "swap"),
+        Vec::from_array(
+            &e,
+            [Condition {
+                arg_index: 0,
+                operator: Operator::Eq,
+                expected_value: ExpectedValue::U32(100),
+            }],
+        ),
+    );
+
+    e.as_contract(&policy_id, || {
+        conditions::install(
+            &e,
+            &ParameterScopedAccountParams { conditions },
+            &rule,
+            &smart_account,
+        );
+    });
+
+    // Pass Symbol instead of U32 -> try_into_val fails -> compare_ord returns false -> ConditionFailed
+    let context = create_contract_context(
+        &e,
+        &target,
+        "swap",
+        Vec::from_array(&e, [Symbol::new(&e, "bad_val").into_val(&e)]),
+    );
+    let signers = Vec::from_array(&e, [Signer::Delegated(Address::generate(&e))]);
+
+    e.as_contract(&policy_id, || {
+        conditions::enforce(&e, &context, &signers, &rule, &smart_account);
+    });
+}
+
+#[test]
+fn test_gas_calibration_and_resource_bounds_v22() {
+    let (e, smart_account, _, target, policy_id) = setup();
+    let rule = create_context_rule(&e, &target);
+
+    let mut conditions = Map::new(&e);
+    conditions.set(
+        Symbol::new(&e, "transfer"),
+        Vec::from_array(
+            &e,
+            [Condition {
+                arg_index: 0,
+                operator: Operator::Eq,
+                expected_value: ExpectedValue::U32(50),
+            }],
+        ),
+    );
+
+    e.as_contract(&policy_id, || {
+        conditions::install(
+            &e,
+            &ParameterScopedAccountParams { conditions },
+            &rule,
+            &smart_account,
+        );
+    });
+
+    let context =
+        create_contract_context(&e, &target, "transfer", soroban_sdk::vec![&e, 50u32.into_val(&e)]);
+    let signers = Vec::from_array(&e, [Signer::Delegated(Address::generate(&e))]);
+
+    // Reset budget before benchmarking parameter scoped enforce under Host v22 parameters
+    e.cost_estimate().budget().reset_default();
+
+    e.as_contract(&policy_id, || {
+        conditions::enforce(&e, &context, &signers, &rule, &smart_account);
+    });
+
+    let cpu_cost = e.cost_estimate().budget().cpu_instruction_cost();
+    let mem_cost = e.cost_estimate().budget().memory_bytes_cost();
+
+    const TX_MAX_CPU_INSTRUCTIONS: u64 = 100_000_000;
+    const TX_MAX_MEMORY_BYTES: u64 = 41_943_040; // 40 MiB
+
+    assert!(cpu_cost > 0, "CPU cost must be metered");
+    assert!(mem_cost > 0, "Memory cost must be metered");
+    assert!(
+        cpu_cost < TX_MAX_CPU_INSTRUCTIONS,
+        "CPU cost {} exceeds transaction limit {}",
+        cpu_cost,
+        TX_MAX_CPU_INSTRUCTIONS
+    );
+    assert!(
+        mem_cost < TX_MAX_MEMORY_BYTES,
+        "Memory cost {} exceeds transaction limit {}",
+        mem_cost,
+        TX_MAX_MEMORY_BYTES
+    );
 }

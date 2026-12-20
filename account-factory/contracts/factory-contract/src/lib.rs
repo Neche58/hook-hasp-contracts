@@ -8,10 +8,29 @@ use stellar_accounts::{
     policies::simple_threshold::SimpleThresholdAccountParams, smart_account::Signer,
 };
 
+// ################## CONSTANTS ##################
+
+/// A ledger closes approximately every 5 seconds; 17 280 ledgers ≈ 1 day.
+const DAY_IN_LEDGERS: u32 = 17_280;
+
+/// Persistent entries are extended to this many ledgers on every write.
+/// 30 days worth of ledgers keeps deployed-account records alive well
+/// beyond any typical activity gap.
+const REGISTRY_EXTEND_AMOUNT: u32 = 30 * DAY_IN_LEDGERS;
+
+/// Only extend when the remaining TTL falls below this threshold (29 days)
+/// to avoid paying for an extension on every call when the entry is fresh.
+const REGISTRY_TTL_THRESHOLD: u32 = REGISTRY_EXTEND_AMOUNT - DAY_IN_LEDGERS;
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataKey {
     Config,
+    /// Persistent registry entry for a deployed account. The key is the
+    /// account address; the value is the ledger sequence at which it was
+    /// created. Stored as `Persistent` so it survives long dormancy with
+    /// TTL renewal on every `create_account` call.
+    AccountRegistry(Address),
 }
 
 #[contracttype]
@@ -21,6 +40,11 @@ pub struct FactoryConfig {
     pub ed25519_verifier: Address,
     pub webauthn_verifier: Address,
     pub threshold_policy: Address,
+    /// The approved default-token set for this factory, fixed at construction.
+    /// Every token a `create_account_with_tokens` request names must be in
+    /// this set, so a factory deployer can restrict the assets a default
+    /// account may be configured with to a pre-approved set.
+    pub approved_default_tokens: Vec<Address>,
 }
 
 #[contracttype]
@@ -63,10 +87,19 @@ pub enum FactoryError {
     MissingThreshold = 5,
     InvalidThreshold = 6,
     InvalidEd25519Key = 7,
+    /// An internal invariant was violated. This should never be reachable in
+    /// correct operation; it exists solely to give `.unwrap_or_else` a
+    /// `panic_with_error!` target that is unambiguously distinct from all
+    /// application-level errors.
+    InternalError = 8,
     InvalidWebAuthnKey = 9,
     InvalidEd25519Verifier = 10,
     InvalidWebAuthnVerifier = 12,
     InvalidThresholdPolicy = 13,
+    /// A token listed in `approved_default_tokens` is not a deployed contract.
+    InvalidApprovedToken = 14,
+    /// A requested default token is not in the factory's approved set.
+    TokenNotWhitelisted = 15,
 }
 
 #[contractevent]
@@ -92,6 +125,7 @@ impl Contract {
         ed25519_verifier: Address,
         webauthn_verifier: Address,
         threshold_policy: Address,
+        approved_default_tokens: Vec<Address>,
     ) {
         if env.storage().instance().has(&DataKey::Config) {
             panic_with_error!(&env, FactoryError::AlreadyInitialized);
@@ -99,17 +133,44 @@ impl Contract {
         validate_singleton_address(&env, &ed25519_verifier, FactoryError::InvalidEd25519Verifier);
         validate_singleton_address(&env, &webauthn_verifier, FactoryError::InvalidWebAuthnVerifier);
         validate_singleton_address(&env, &threshold_policy, FactoryError::InvalidThresholdPolicy);
+        // Every approved default token must itself be a deployed contract, so a
+        // bogus / phantom address can't be smuggled into the whitelist at
+        // factory-deploy time and later treated as an approved asset.
+        for token in approved_default_tokens.iter() {
+            validate_singleton_address(&env, &token, FactoryError::InvalidApprovedToken);
+        }
 
         let config = FactoryConfig {
             smart_account_wasm_hash,
             ed25519_verifier,
             webauthn_verifier,
             threshold_policy,
+            approved_default_tokens,
         };
         env.storage().instance().set(&DataKey::Config, &config);
         env.storage().instance().extend_ttl(100, 1_555_200);
     }
 
+    /// Computes the deterministic smart account address that will be deployed
+    /// for the given initialization parameters without actually deploying it.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - Access to the Soroban environment.
+    /// * `params` - Initialization parameters specifying the initial signers, threshold, and deploy salt.
+    ///
+    /// # Returns
+    ///
+    /// The deterministic address of the smart account.
+    ///
+    /// # Errors
+    ///
+    /// * [`FactoryError::NoSigners`] - If `signers` is empty.
+    /// * [`FactoryError::DuplicateSigner`] - If duplicate signers are detected after canonicalization.
+    /// * [`FactoryError::MissingThreshold`] - If threshold is missing when more than 1 signer is provided.
+    /// * [`FactoryError::InvalidThreshold`] - If threshold is 0 or exceeds the number of signers.
+    /// * [`FactoryError::InvalidEd25519Key`] - If an Ed25519 signer key length is not 32 bytes.
+    /// * [`FactoryError::InvalidWebAuthnKey`] - If a WebAuthn public key is less than 65 bytes or does not start with `0x04`.
     pub fn get_account_address(env: Env, params: AccountInitParams) -> Address {
         let normalized = normalize_params(&env, params);
         env.deployer()
@@ -117,14 +178,78 @@ impl Contract {
             .deployed_address()
     }
 
+    /// Deploys a new Latch smart account configured with the specified signers
+    /// and threshold policy. If an account at the deterministic address already exists,
+    /// returns its address idempotently without attempting redeployment.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - Access to the Soroban environment.
+    /// * `params` - Initialization parameters specifying initial signers, threshold, and deploy salt.
+    ///
+    /// # Returns
+    ///
+    /// The address of the deployed (or existing) smart account.
+    ///
+    /// # Errors
+    ///
+    /// * [`FactoryError::MissingConfig`] - If factory configuration is not set.
+    /// * [`FactoryError::NoSigners`] - If `signers` is empty.
+    /// * [`FactoryError::DuplicateSigner`] - If duplicate signers are detected.
+    /// * [`FactoryError::MissingThreshold`] - If threshold is omitted when multiple signers exist.
+    /// * [`FactoryError::InvalidThreshold`] - If threshold is zero or greater than the number of signers.
+    /// * [`FactoryError::InvalidEd25519Key`] - If an Ed25519 signer key length is not 32 bytes.
+    /// * [`FactoryError::InvalidWebAuthnKey`] - If a WebAuthn public key is invalid.
+    ///
+    /// # Events
+    ///
+    /// * topics - `["account_created"]`
+    /// * data - `[account: Address]`
     pub fn create_account(env: Env, params: AccountInitParams) -> Address {
+        let default_tokens = Vec::new(&env);
+        Self::create_account_with_tokens(env, params, default_tokens)
+    }
+
+    /// Creates a smart account, additionally enforcing the factory's
+    /// approved-token whitelist against `default_tokens`.
+    ///
+    /// Behaves exactly like [`create_account`](Self::create_account) —
+    /// deterministic, idempotent deployment at the precomputed address — but
+    /// unconditionally validates `default_tokens` against the factory's
+    /// `approved_default_tokens` set before returning (even if the account
+    /// was already deployed).
+    ///
+    /// `get_account_address` is unaffected: the account's address is derived
+    /// from its signers (and salt) alone, so `default_tokens` are a
+    /// creation-time policy enforced here, not part of the address identity.
+    ///
+    /// # Errors
+    ///
+    /// * [`FactoryError::TokenNotWhitelisted`] - When a requested default token
+    ///   is not in the factory's approved set.
+    pub fn create_account_with_tokens(
+        env: Env,
+        params: AccountInitParams,
+        default_tokens: Vec<Address>,
+    ) -> Address {
         let config = get_config(&env);
+        validate_default_tokens(&env, &default_tokens, &config.approved_default_tokens);
         let normalized = normalize_params(&env, params);
         let account_salt = compute_account_deploy_salt(&env, &normalized);
         let deployer = env.deployer().with_current_contract(account_salt);
         let account_address = deployer.deployed_address();
 
         if account_address.executable().is_some() {
+            // Account already exists; still refresh its registry TTL so the
+            // entry does not expire while the account remains live.
+            let registry_key = DataKey::AccountRegistry(account_address.clone());
+            if env.storage().persistent().has(&registry_key) {
+                env.storage().persistent().extend_ttl(
+                    &registry_key,
+                    REGISTRY_TTL_THRESHOLD,
+                    REGISTRY_EXTEND_AMOUNT,
+                );
+            }
             return account_address;
         }
 
@@ -133,10 +258,53 @@ impl Contract {
             build_account_policies(&env, &config, &normalized.effective_threshold, signers.len());
 
         let account = deployer.deploy_v2(config.smart_account_wasm_hash, (&signers, &policies));
+
+        // Write a persistent registry entry for the newly created account.
+        // The entry records the creation ledger and is immediately extended
+        // to the full REGISTRY_EXTEND_AMOUNT so it survives long dormancy.
+        let registry_key = DataKey::AccountRegistry(account.clone());
+        env.storage().persistent().set(&registry_key, &env.ledger().sequence());
+        env.storage().persistent().extend_ttl(
+            &registry_key,
+            REGISTRY_TTL_THRESHOLD,
+            REGISTRY_EXTEND_AMOUNT,
+        );
+
         AccountCreated { account: account.clone() }.publish(&env);
         account
     }
 
+    /// Returns the ledger sequence at which the given account was created by
+    /// this factory, or `None` if the account is unknown or its registry
+    /// entry has expired.
+    pub fn get_account_created_at(env: Env, account: Address) -> Option<u32> {
+        let registry_key = DataKey::AccountRegistry(account);
+        env.storage()
+            .persistent()
+            .get::<_, u32>(&registry_key)
+            .inspect(|_| {
+                env.storage().persistent().extend_ttl(
+                    &registry_key,
+                    REGISTRY_TTL_THRESHOLD,
+                    REGISTRY_EXTEND_AMOUNT,
+                );
+            })
+    }
+
+    /// Retrieves the configured verifier contract address for a given signer kind.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - Access to the Soroban environment.
+    /// * `signer_kind` - The kind of signer (`Ed25519` or `WebAuthn`).
+    ///
+    /// # Returns
+    ///
+    /// The contract address of the verifier singleton.
+    ///
+    /// # Errors
+    ///
+    /// * [`FactoryError::MissingConfig`] - If factory configuration is not initialized.
     pub fn get_verifier(env: Env, signer_kind: SignerKind) -> Address {
         let config = get_config(&env);
         match signer_kind {
@@ -145,8 +313,26 @@ impl Contract {
         }
     }
 
+    /// Retrieves the configured threshold policy contract address.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - Access to the Soroban environment.
+    ///
+    /// # Returns
+    ///
+    /// The contract address of the threshold policy singleton.
+    ///
+    /// # Errors
+    ///
+    /// * [`FactoryError::MissingConfig`] - If factory configuration is not initialized.
     pub fn get_threshold_policy(env: Env) -> Address {
         get_config(&env).threshold_policy
+    }
+
+    /// Returns the factory's approved default-token set.
+    pub fn get_approved_default_tokens(env: Env) -> Vec<Address> {
+        get_config(&env).approved_default_tokens
     }
 }
 
@@ -202,7 +388,7 @@ fn canonicalize_signers(env: &Env, signers: &Vec<AccountSignerInit>) -> Vec<Acco
         let mut idx = 0u32;
 
         while idx < canonical.len() {
-            let existing = canonical.get(idx).unwrap();
+            let existing = canonical.get(idx).unwrap_or_else(|| panic_with_error!(env, FactoryError::InternalError));
             match compare_signers(&existing, &signer) {
                 core::cmp::Ordering::Equal => {
                     panic_with_error!(env, FactoryError::DuplicateSigner);
@@ -262,6 +448,18 @@ fn validate_signer_shape(env: &Env, signer: &AccountSignerInit) {
 fn validate_singleton_address(env: &Env, address: &Address, error: FactoryError) {
     if address.executable().is_none() {
         panic_with_error!(env, error);
+    }
+}
+
+/// Rejects `default_tokens` that are not in the factory's `approved` set, so
+/// an account cannot be configured with assets the factory deployer did not
+/// pre-approve. The approved set is itself validated at construction (every
+/// entry must be a deployed contract), so membership here is sufficient.
+fn validate_default_tokens(env: &Env, default_tokens: &Vec<Address>, approved: &Vec<Address>) {
+    for token in default_tokens.iter() {
+        if approved.first_index_of(token).is_none() {
+            panic_with_error!(env, FactoryError::TokenNotWhitelisted);
+        }
     }
 }
 
