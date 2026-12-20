@@ -130,7 +130,7 @@ fn withdraw_before_unlock_rejected() {
 
     // Current ledger is 100, unlock is 1000 — still locked.
     assert!(e.ledger().sequence() < UNLOCK_LEDGER);
-    client.withdraw(&token_addr, &DEPOSIT_AMOUNT, &owner);
+    client.withdraw(&token_addr, &DEPOSIT_AMOUNT, &owner, &DEPOSIT_AMOUNT);
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn withdraw_after_unlock_succeeds() {
         li.sequence_number = UNLOCK_LEDGER + 1;
     });
 
-    client.withdraw(&token_addr, &DEPOSIT_AMOUNT, &owner);
+    client.withdraw(&token_addr, &DEPOSIT_AMOUNT, &owner, &DEPOSIT_AMOUNT);
 
     assert_eq!(client.get_balance(&token_addr), 0);
     // Owner received the funds back.
@@ -164,7 +164,7 @@ fn withdraw_at_exact_unlock_ledger_succeeds() {
         li.sequence_number = UNLOCK_LEDGER;
     });
 
-    client.withdraw(&token_addr, &DEPOSIT_AMOUNT, &owner);
+    client.withdraw(&token_addr, &DEPOSIT_AMOUNT, &owner, &DEPOSIT_AMOUNT);
 
     assert_eq!(client.get_balance(&token_addr), 0);
 }
@@ -189,11 +189,11 @@ fn withdraw_non_owner_rejected_before_unlock() {
             invoke: &MockAuthInvoke {
                 contract: &client.address,
                 fn_name: "withdraw",
-                args: (&token_addr, DEPOSIT_AMOUNT, &non_owner).into_val(&env),
+                args: (&token_addr, DEPOSIT_AMOUNT, &non_owner, DEPOSIT_AMOUNT).into_val(&env),
                 sub_invokes: &[],
             },
         }])
-        .withdraw(&token_addr, &DEPOSIT_AMOUNT, &non_owner);
+        .withdraw(&token_addr, &DEPOSIT_AMOUNT, &non_owner, &DEPOSIT_AMOUNT);
 }
 
 #[test]
@@ -216,11 +216,11 @@ fn withdraw_non_owner_rejected_after_unlock() {
             invoke: &MockAuthInvoke {
                 contract: &client.address,
                 fn_name: "withdraw",
-                args: (&token_addr, DEPOSIT_AMOUNT, &non_owner).into_val(&e),
+                args: (&token_addr, DEPOSIT_AMOUNT, &non_owner, DEPOSIT_AMOUNT).into_val(&e),
                 sub_invokes: &[],
             },
         }])
-        .withdraw(&token_addr, &DEPOSIT_AMOUNT, &non_owner);
+        .withdraw(&token_addr, &DEPOSIT_AMOUNT, &non_owner, &DEPOSIT_AMOUNT);
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -245,8 +245,8 @@ fn works_with_multiple_tokens() {
     });
 
     // Withdraw each token separately.
-    client.withdraw(&token_a, &DEPOSIT_AMOUNT, &owner);
-    client.withdraw(&token_b, &(DEPOSIT_AMOUNT * 2), &owner);
+    client.withdraw(&token_a, &DEPOSIT_AMOUNT, &owner, &DEPOSIT_AMOUNT);
+    client.withdraw(&token_b, &(DEPOSIT_AMOUNT * 2), &owner, &(DEPOSIT_AMOUNT * 2));
 
     assert_eq!(client.get_balance(&token_a), 0);
     assert_eq!(client.get_balance(&token_b), 0);
@@ -278,7 +278,7 @@ fn withdraw_emits_event() {
         li.sequence_number = UNLOCK_LEDGER + 1;
     });
 
-    client.withdraw(&token_addr, &DEPOSIT_AMOUNT, &owner);
+    client.withdraw(&token_addr, &DEPOSIT_AMOUNT, &owner, &DEPOSIT_AMOUNT);
 
     // Filter events to only those emitted by the vault contract.
     let vault_events = e.events().all().filter_by_contract(&client.address);
@@ -304,12 +304,12 @@ fn partial_withdraw_leaves_remainder() {
     });
 
     let half = DEPOSIT_AMOUNT / 2;
-    client.withdraw(&token_addr, &half, &owner);
+    client.withdraw(&token_addr, &half, &owner, &half);
 
     assert_eq!(client.get_balance(&token_addr), DEPOSIT_AMOUNT - half);
 
     // Second withdrawal for the rest.
-    client.withdraw(&token_addr, &(DEPOSIT_AMOUNT - half), &owner);
+    client.withdraw(&token_addr, &(DEPOSIT_AMOUNT - half), &owner, &(DEPOSIT_AMOUNT - half));
     assert_eq!(client.get_balance(&token_addr), 0);
 }
 
@@ -407,7 +407,9 @@ fn e2e_deploy_via_smart_account() {
     });
 
     let vault_address = smart_account_client.deploy_contract(&wasm_hash, &salt, &init_args);
-    let vault_client = TimelockVaultClient::new(&e, &vault_address);
+    // Use the imported WASM client so the E2E test stays compatible with the
+    // checked-in `testdata/timelock_vault.wasm` artifact.
+    let vault_client = timelock_vault_wasm::Client::new(&e, &vault_address);
 
     // 4. Verify the vault is owned by the smart account.
     assert_eq!(vault_client.get_owner(), account_id);
@@ -435,4 +437,329 @@ fn e2e_deploy_via_smart_account() {
 
     vault_client.withdraw(&token_id.address(), &10_000_000, &account_id);
     assert_eq!(vault_client.get_balance(&token_id.address()), 0);
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Adversarial Re-entrancy Attack Simulation (#82)
+// ────────────────────────────────────────────────────────────────────────────
+
+#[soroban_sdk::contracttype]
+pub enum ReentrantDataKey {
+    Vault,
+    Token,
+    Owner,
+    AttackAttempted,
+    AttackSucceeded,
+    WithdrawAmount,
+}
+
+#[soroban_sdk::contract]
+struct MaliciousReentrantToken;
+
+#[soroban_sdk::contractimpl]
+impl MaliciousReentrantToken {
+    pub fn init(
+        e: Env,
+        vault: Address,
+        owner: Address,
+        withdraw_amount: i128,
+    ) {
+        e.storage().persistent().set(&ReentrantDataKey::Vault, &vault);
+        e.storage().persistent().set(&ReentrantDataKey::Owner, &owner);
+        e.storage().persistent().set(&ReentrantDataKey::WithdrawAmount, &withdraw_amount);
+        e.storage().persistent().set(&ReentrantDataKey::AttackAttempted, &false);
+        e.storage().persistent().set(&ReentrantDataKey::AttackSucceeded, &false);
+    }
+
+    pub fn transfer(e: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+
+        let bal_from = Self::balance(e.clone(), from.clone());
+        if bal_from < amount {
+            panic!("insufficient balance");
+        }
+
+        // Deduct balance from sender first (standard state update before external call / callback)
+        e.storage().persistent().set(&from, &(bal_from - amount));
+        let bal_to = Self::balance(e.clone(), to.clone());
+        e.storage().persistent().set(&to, &(bal_to + amount));
+
+        let vault: Option<Address> = e.storage().persistent().get(&ReentrantDataKey::Vault);
+        if let Some(vault_addr) = vault {
+            // Trigger attack on withdrawal transfer out from the vault
+            if from == vault_addr {
+                let attempted: bool = e
+                    .storage()
+                    .persistent()
+                    .get(&ReentrantDataKey::AttackAttempted)
+                    .unwrap_or(false);
+
+                if !attempted {
+                    e.storage().persistent().set(&ReentrantDataKey::AttackAttempted, &true);
+
+                    let owner: Address =
+                        e.storage().persistent().get(&ReentrantDataKey::Owner).unwrap();
+                    let withdraw_amount: i128 = e
+                        .storage()
+                        .persistent()
+                        .get(&ReentrantDataKey::WithdrawAmount)
+                        .unwrap();
+                    let this_token = e.current_contract_address();
+
+                    // Adversarial simulation: attempt recursive re-entrant withdrawal back into timelock vault
+                    let client = TimelockVaultClient::new(&e, &vault_addr);
+                    let reentrant_res =
+                        client.try_withdraw(&this_token, &withdraw_amount, &owner, &withdraw_amount);
+
+                    if reentrant_res.is_ok() {
+                        e.storage().persistent().set(&ReentrantDataKey::AttackSucceeded, &true);
+                    } else {
+                        // Re-entrancy attack was blocked (e.g. insufficient remaining balance or call trapped)
+                        e.storage().persistent().set(&ReentrantDataKey::AttackSucceeded, &false);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn mint(e: Env, to: Address, amount: i128) {
+        let balance = Self::balance(e.clone(), to.clone());
+        e.storage().persistent().set(&to, &(balance + amount));
+    }
+
+    pub fn balance(e: Env, account: Address) -> i128 {
+        e.storage().persistent().get(&account).unwrap_or(0)
+    }
+
+    pub fn attack_attempted(e: Env) -> bool {
+        e.storage().persistent().get(&ReentrantDataKey::AttackAttempted).unwrap_or(false)
+    }
+
+    pub fn attack_succeeded(e: Env) -> bool {
+        e.storage().persistent().get(&ReentrantDataKey::AttackSucceeded).unwrap_or(false)
+    }
+}
+
+#[test]
+fn adversarial_reentrancy_withdrawal_attack_fails() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    // Ledger sequence starts at 100, vault unlock ledger is at 1,000
+    e.ledger().with_mut(|li| {
+        li.sequence_number = 100;
+    });
+
+    let owner = Address::generate(&e);
+    let vault_id = e.register(TimelockVault, (&owner, UNLOCK_LEDGER));
+    let vault_client = TimelockVaultClient::new(&e, &vault_id);
+
+    // Deploy malicious token contract configured to re-enter vault upon withdrawal
+    let malicious_token_id = e.register(MaliciousReentrantToken, ());
+    let malicious_client = MaliciousReentrantTokenClient::new(&e, &malicious_token_id);
+
+    let initial_deposit = 10_000_000i128;
+    let withdraw_amount = 6_000_000i128;
+
+    malicious_client.init(&vault_id, &owner, &withdraw_amount);
+
+    // Mint tokens to owner and deposit into timelock vault
+    malicious_client.mint(&owner, &initial_deposit);
+    vault_client.deposit(&owner, &malicious_token_id, &initial_deposit);
+
+    assert_eq!(vault_client.get_balance(&malicious_token_id), initial_deposit);
+    assert_eq!(malicious_client.balance(&vault_id), initial_deposit);
+
+    // Advance ledger sequence past unlock point
+    e.ledger().with_mut(|li| {
+        li.sequence_number = UNLOCK_LEDGER + 1;
+    });
+
+    // Owner performs legitimate withdrawal
+    vault_client.withdraw(&malicious_token_id, &withdraw_amount, &owner, &withdraw_amount);
+
+    // Verify the adversarial callback attempted re-entrancy
+    assert!(malicious_client.attack_attempted());
+    // Verify recursive re-entrant withdrawal failed
+    assert!(!malicious_client.attack_succeeded());
+
+    // Invariant: Balance remains strictly preserved and correct
+    let remaining_vault_balance = vault_client.get_balance(&malicious_token_id);
+    let expected_remaining = initial_deposit - withdraw_amount;
+    assert_eq!(remaining_vault_balance, expected_remaining);
+    assert_eq!(malicious_client.balance(&vault_id), expected_remaining);
+    assert_eq!(malicious_client.balance(&owner), withdraw_amount);
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Slippage protection & InvalidAmount tests (#180)
+// ────────────────────────────────────────────────────────────────────────────
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")] // SlippageExceeded
+fn withdraw_rejects_zero_min_amount_out() {
+    let (e, owner, client, token_addr, _sac) = setup_env();
+
+    client.deposit(&owner, &token_addr, &DEPOSIT_AMOUNT);
+
+    e.ledger().with_mut(|li| {
+        li.sequence_number = UNLOCK_LEDGER + 1;
+    });
+
+    client.withdraw(&token_addr, &DEPOSIT_AMOUNT, &owner, &0);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")] // SlippageExceeded
+fn withdraw_rejects_negative_min_amount_out() {
+    let (e, owner, client, token_addr, _sac) = setup_env();
+
+    client.deposit(&owner, &token_addr, &DEPOSIT_AMOUNT);
+
+    e.ledger().with_mut(|li| {
+        li.sequence_number = UNLOCK_LEDGER + 1;
+    });
+
+    client.withdraw(&token_addr, &DEPOSIT_AMOUNT, &owner, &-1);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")] // SlippageExceeded
+fn withdraw_rejects_amount_below_min_amount_out() {
+    let (e, owner, client, token_addr, _sac) = setup_env();
+
+    client.deposit(&owner, &token_addr, &DEPOSIT_AMOUNT);
+
+    e.ledger().with_mut(|li| {
+        li.sequence_number = UNLOCK_LEDGER + 1;
+    });
+
+    client.withdraw(&token_addr, &DEPOSIT_AMOUNT, &owner, &(DEPOSIT_AMOUNT + 1));
+}
+
+#[test]
+fn withdraw_accepts_amount_equal_to_min_amount_out() {
+    let (e, owner, client, token_addr, _sac) = setup_env();
+
+    client.deposit(&owner, &token_addr, &DEPOSIT_AMOUNT);
+
+    e.ledger().with_mut(|li| {
+        li.sequence_number = UNLOCK_LEDGER + 1;
+    });
+
+    client.withdraw(&token_addr, &DEPOSIT_AMOUNT, &owner, &DEPOSIT_AMOUNT);
+    assert_eq!(client.get_balance(&token_addr), 0);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #6)")] // InvalidAmount
+fn deposit_rejects_zero_amount() {
+    let (_e, owner, client, token_addr, _sac) = setup_env();
+    client.deposit(&owner, &token_addr, &0);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #6)")] // InvalidAmount
+fn deposit_rejects_negative_amount() {
+    let (_e, owner, client, token_addr, _sac) = setup_env();
+    client.deposit(&owner, &token_addr, &-1);
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Safe-transfer return-value tests (#171)
+// ────────────────────────────────────────────────────────────────────────────
+
+#[soroban_sdk::contract]
+struct MockBoolTrueToken;
+
+#[soroban_sdk::contractimpl]
+impl MockBoolTrueToken {
+    pub fn transfer(_e: Env, _from: Address, _to: Address, _amount: i128) -> bool {
+        true
+    }
+}
+
+#[soroban_sdk::contract]
+struct MockBoolFalseToken;
+
+#[soroban_sdk::contractimpl]
+impl MockBoolFalseToken {
+    pub fn transfer(_e: Env, _from: Address, _to: Address, _amount: i128) -> bool {
+        false
+    }
+}
+
+#[test]
+fn safe_transfer_accepts_bool_true_token() {
+    let (e, owner, client, _, _) = setup_env();
+    let token_id = e.register(MockBoolTrueToken, ());
+
+    client.deposit(&owner, &token_id, &DEPOSIT_AMOUNT);
+
+    e.ledger().with_mut(|li| {
+        li.sequence_number = UNLOCK_LEDGER + 1;
+    });
+
+    client.withdraw(&token_id, &DEPOSIT_AMOUNT, &owner, &DEPOSIT_AMOUNT);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #4)")] // TokenTransferFailed
+fn safe_transfer_rejects_bool_false_token_on_deposit() {
+    let (e, owner, client, _, _) = setup_env();
+    let token_id = e.register(MockBoolFalseToken, ());
+
+    client.deposit(&owner, &token_id, &DEPOSIT_AMOUNT);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #4)")] // TokenTransferFailed
+fn safe_transfer_rejects_bool_false_token_on_withdraw() {
+    let (e, owner, client, _, _) = setup_env();
+    let token_id = e.register(MockBoolFalseToken, ());
+
+    e.ledger().with_mut(|li| {
+        li.sequence_number = UNLOCK_LEDGER + 1;
+    });
+
+    client.withdraw(&token_id, &DEPOSIT_AMOUNT, &owner, &DEPOSIT_AMOUNT);
+}
+
+#[test]
+fn test_gas_calibration_and_resource_bounds_v22() {
+    let (e, owner, client, token_address, _) = setup_env();
+
+    // Deposit tokens into vault
+    client.deposit(&owner, &token_address, &DEPOSIT_AMOUNT);
+
+    // Fast-forward ledger past unlock point
+    e.ledger().with_mut(|li| {
+        li.sequence_number = UNLOCK_LEDGER + 1;
+    });
+
+    // Reset budget before benchmarking withdrawal under Host v22 parameters
+    e.cost_estimate().budget().reset_default();
+
+    client.withdraw(&token_address, &DEPOSIT_AMOUNT, &owner, &DEPOSIT_AMOUNT);
+
+    let cpu_cost = e.cost_estimate().budget().cpu_instruction_cost();
+    let mem_cost = e.cost_estimate().budget().memory_bytes_cost();
+
+    const TX_MAX_CPU_INSTRUCTIONS: u64 = 100_000_000;
+    const TX_MAX_MEMORY_BYTES: u64 = 41_943_040; // 40 MiB
+
+    assert!(cpu_cost > 0, "CPU cost must be metered");
+    assert!(mem_cost > 0, "Memory cost must be metered");
+    assert!(
+        cpu_cost < TX_MAX_CPU_INSTRUCTIONS,
+        "CPU cost {} exceeds transaction limit {}",
+        cpu_cost,
+        TX_MAX_CPU_INSTRUCTIONS
+    );
+    assert!(
+        mem_cost < TX_MAX_MEMORY_BYTES,
+        "Memory cost {} exceeds transaction limit {}",
+        mem_cost,
+        TX_MAX_MEMORY_BYTES
+    );
 }
